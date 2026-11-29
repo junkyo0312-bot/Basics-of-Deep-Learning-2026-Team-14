@@ -10,3 +10,6 @@ vitpose/data/
 /checkpoints/
 /outputs/
 *.pth
+*.pt
+*.ckpt
+.ipynb_checkpoints/
