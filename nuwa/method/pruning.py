@@ -2,6 +2,7 @@
 
 
 import argparse
+import copy
 from datetime import datetime
 import gc
 import json
@@ -362,6 +363,83 @@ def pruning_vit(args, model_anchor, original_size, mha=True, mlp=True):
     return model_anchor.eval()
 
 
+RANKING_CHOICES = ("nuwa", "taylor") + ranking_module.KINDS
+
+
+def add_ranking_arguments(parser):
+    parser.add_argument("--ranking", choices=RANKING_CHOICES, default="nuwa",
+                        help="Neuron ranking; nuwa keeps the original activation score, taylor uses pose-loss Taylor, obs uses A3")
+    parser.add_argument("--blend-with", choices=RANKING_CHOICES,
+                        help="Blend --ranking with this ranking by within-layer rank")
+    parser.add_argument("--blend-lambda", type=float, default=0.5, help="Weight of --blend-with in [0, 1]")
+    parser.add_argument("--damp", type=float, help="Relative eigenvalue floor for OBS rankings; default rcond^2 of the pinv")
+
+
+def _collect_taylor_features(cfg, model, args, species, split_id, token_counts, directory, config_path):
+    """Delegate Taylor scoring to the existing nuwa.experiments Taylor path unchanged."""
+    from ..experiments.ofp import make_ofp_feature_collector
+    from ..experiments.run_single import collect_stable_crops
+
+    sample_limit = 2 if args.smoke_test else None
+    calibration_limit = 2 if args.smoke_test else int(args.calibration_samples)
+    settings = {
+        "config": str(config_path),
+        "data_root": str(resolve_project_path(args.data_root)),
+        "species": list(species),
+        "split_id": int(split_id),
+        "seed": int(args.seed),
+        "importance_samples": sample_limit,
+        "calibration_samples": calibration_limit,
+    }
+    fixed = collect_stable_crops(settings)
+    shared = {}
+    feature_dir = Path(directory) / "taylor_features"
+    feature_dir.mkdir(parents=True, exist_ok=True)
+    collector = make_ofp_feature_collector(fixed, "taylor", shared, feature_dir)
+    collecting_args = copy.copy(args)
+    collecting_args.smoke_test = False
+    collecting_args.strategy = "optimize"
+    collecting_args.calibration_samples = calibration_limit
+    scores, paths, calibration = collector(
+        cfg, model, collecting_args, species, split_id, token_counts, directory,
+    )
+    return scores, shared.get("activation_scores"), paths, calibration
+
+
+def _apply_taylor_ranking(model, paths, targets, taylor_scores, activation_scores, args, output_dir):
+    """Combine Taylor scores with an optional --blend-with ranking without altering Taylor scoring."""
+    print("Ranking neurons: {}{}".format(args.ranking, " + " + args.blend_with if args.blend_with else ""), flush=True)
+    if args.ranking == "taylor" and args.blend_with in (None, "taylor"):
+        return taylor_scores, []
+    if {args.ranking, args.blend_with} == {"taylor", "nuwa"}:
+        if activation_scores is None:
+            raise RuntimeError("Activation scores are required to blend taylor with nuwa")
+        first_list, second_list = (
+            (taylor_scores, activation_scores) if args.ranking == "taylor" else (activation_scores, taylor_scores)
+        )
+        scores = [ranking_module.blend(a, b, args.blend_lambda) for a, b in zip(first_list, second_list)]
+        ranking_report = [
+            {"block": index, "width": len(score), "target": int(target), "ranking": args.ranking,
+             "blend_with": args.blend_with, "blend_lambda": float(args.blend_lambda)}
+            for index, (score, target) in enumerate(zip(scores, targets))
+        ]
+    else:
+        fc2_weights = [block.mlp.fc2.weight.detach().cpu().double().numpy() for block in model.backbone.blocks]
+        first_kind = "nuwa" if args.ranking == "taylor" else args.ranking
+        second_kind = "nuwa" if args.blend_with == "taylor" else args.blend_with
+        scores, ranking_report = ranking_module.score_blocks(
+            fc2_weights, paths, targets, taylor_scores, first_kind, second_kind, args.blend_lambda, args.damp,
+        )
+        for entry in ranking_report:
+            if args.ranking == "taylor":
+                entry["ranking"] = "taylor"
+            if args.blend_with == "taylor" and "blend_with" in entry:
+                entry["blend_with"] = "taylor"
+    np.savez_compressed(output_dir / "ranking_scores.npz",
+                        **{"block_{}".format(i): score for i, score in enumerate(scores)})
+    return scores, ranking_report
+
+
 def get_args_parser():
     parser = CommandParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -379,12 +457,7 @@ def get_args_parser():
     parser.add_argument("--skip-attention", action="store_true", help="MLP-only ablation; skip attention SVD")
     parser.add_argument("--skip-mlp", action="store_true", help="Attention-only ablation; skip MLP pruning")
     parser.add_argument("--calibration-samples", type=int, default=128)
-    parser.add_argument("--ranking", choices=("nuwa",) + ranking_module.KINDS, default="nuwa",
-                        help="Neuron ranking; nuwa keeps the original activation score")
-    parser.add_argument("--blend-with", choices=("nuwa",) + ranking_module.KINDS,
-                        help="Blend --ranking with this ranking by within-layer rank")
-    parser.add_argument("--blend-lambda", type=float, default=0.5, help="Weight of --blend-with in [0, 1]")
-    parser.add_argument("--damp", type=float, help="Relative eigenvalue floor for OBS rankings; default rcond^2 of the pinv")
+    add_ranking_arguments(parser)
     add_device_argument(parser)
     parser.add_argument("--out-dir", help="Default: an ofp_<rate> folder beside anchor.pth")
     parser.add_argument("--seed", type=int, default=42)
@@ -497,19 +570,32 @@ def run(args, parser=None):
     with tempfile.TemporaryDirectory(prefix="ofp_work_", dir=str(output_dir)) as temporary:
         temporary_dir = Path(temporary)
         if prune_count:
-            scores, paths, calibration = collect_training_features(
-                cfg, model, args, species, split_id, mha_profile["tokens_per_block"], temporary_dir,
-            )
-            np.savez_compressed(output_dir / "activation_scores.npz",
-                                **{"block_{}".format(i): score for i, score in enumerate(scores)})
-            if args.ranking != "nuwa" or args.blend_with:
-                print("Ranking neurons: {}{}".format(args.ranking, " + " + args.blend_with if args.blend_with else ""), flush=True)
-                scores, ranking_report = ranking_module.score_blocks(
-                    [block.mlp.fc2.weight.detach().cpu().double().numpy() for block in model.backbone.blocks],
-                    paths, targets, scores, args.ranking, args.blend_with, args.blend_lambda, args.damp,
+            if args.ranking == "taylor" or args.blend_with == "taylor":
+                taylor_scores, activation_scores, paths, calibration = _collect_taylor_features(
+                    cfg, model, args, species, split_id, mha_profile["tokens_per_block"], temporary_dir, config_path,
                 )
-                np.savez_compressed(output_dir / "ranking_scores.npz",
+                np.savez_compressed(output_dir / "taylor_scores.npz",
+                                    **{"block_{}".format(i): score for i, score in enumerate(taylor_scores)})
+                if activation_scores is not None:
+                    np.savez_compressed(output_dir / "activation_scores.npz",
+                                        **{"block_{}".format(i): score for i, score in enumerate(activation_scores)})
+                scores, ranking_report = _apply_taylor_ranking(
+                    model, paths, targets, taylor_scores, activation_scores, args, output_dir,
+                )
+            else:
+                scores, paths, calibration = collect_training_features(
+                    cfg, model, args, species, split_id, mha_profile["tokens_per_block"], temporary_dir,
+                )
+                np.savez_compressed(output_dir / "activation_scores.npz",
                                     **{"block_{}".format(i): score for i, score in enumerate(scores)})
+                if args.ranking != "nuwa" or args.blend_with:
+                    print("Ranking neurons: {}{}".format(args.ranking, " + " + args.blend_with if args.blend_with else ""), flush=True)
+                    scores, ranking_report = ranking_module.score_blocks(
+                        [block.mlp.fc2.weight.detach().cpu().double().numpy() for block in model.backbone.blocks],
+                        paths, targets, scores, args.ranking, args.blend_with, args.blend_lambda, args.damp,
+                    )
+                    np.savez_compressed(output_dir / "ranking_scores.npz",
+                                        **{"block_{}".format(i): score for i, score in enumerate(scores)})
             mlp_report = prune_mlps(model, targets, scores, paths, args.strategy)
         if frozen_state_sha256(model, protected_keys) != protected_hash:
             raise RuntimeError("A protected pose-head, normalization, residual or bias tensor changed")

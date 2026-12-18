@@ -30,7 +30,7 @@ from ..utils.pose_results import validate_provenance
 from ..utils.utils import profile_pose_macs, set_seed
 from ..model.vit import forward_heatmaps
 from .get_anchor_model import get_anchor_model
-from .pruning import pruning_vit
+from .pruning import add_ranking_arguments, pruning_vit
 from ..species import add_species_argument, normalize_species, species_slug
 from ..utils.console import CommandParser, command_output, display_path, is_verbose
 from ..engine.scheduler import add_scheduler_arguments, scheduler_settings
@@ -86,6 +86,7 @@ def get_args_parser():
     parser.add_argument("--eval-every", type=int, default=1000)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--calibration-samples", type=int, default=128)
+    add_ranking_arguments(parser)
     parser.add_argument("--strategy", choices=("optimize", "prune"), default="optimize")
     parser.add_argument("--skip-attention", action="store_true")
     parser.add_argument("--retrain", action="store_true", help="Optionally fine-tune the OFP model")
@@ -140,6 +141,8 @@ def run(args, parser=None):
     if min(args.threads, args.steps, args.batch_size, args.eval_every, args.log_every,
            args.calibration_samples, args.finetune_steps, args.repeats) <= 0 or args.warmup < 0:
         parser.error("Counts must be positive; warmup may be zero")
+    if not 0.0 <= args.blend_lambda <= 1.0:
+        parser.error("blend-lambda must lie in [0, 1]")
     try:
         scheduler_settings(args, args.steps)
     except ValueError as error:
@@ -233,7 +236,11 @@ def run(args, parser=None):
         command = common + ["--anchor", str(anchor_path), "--species", *args.species,
                             "--split-id", str(args.split_id), "--pruning-rate", str(args.pruning_rate),
                             "--strategy", args.strategy, "--calibration-samples", str(args.calibration_samples),
-                            "--out-dir", str(prune_dir)]
+                            "--ranking", args.ranking, "--out-dir", str(prune_dir)]
+        if args.blend_with:
+            command += ["--blend-with", args.blend_with, "--blend-lambda", str(args.blend_lambda)]
+        if args.damp is not None:
+            command += ["--damp", str(args.damp)]
         if args.skip_attention:
             command.append("--skip-attention")
         if args.smoke_test:

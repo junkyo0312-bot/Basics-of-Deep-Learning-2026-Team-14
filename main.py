@@ -17,6 +17,8 @@ COMMANDS = {
     "anchor": ("nuwa.method.get_anchor_model", "Learn SKP masks or export saved masks as an anchor"),
     "prune": ("nuwa.method.pruning", "Perform OFP from an anchor or a baseline ablation"),
     "evaluate": ("nuwa.engine.eval", "Run official AP-10K evaluation"),
+    "predict-image": ("nuwa.engine.predict_image", "Run pose estimation and visualization on photos or a COCO/AP-10K JSON"),
+    "predict-video": ("nuwa.engine.predict_video", "Run pose estimation and visualization on a video"),
     "train": ("nuwa.engine.train", "Optionally fine-tune model weights with the pose loss"),
     "profile": ("nuwa.utils.utils", "Measure matrix costs, parameters and forward latency"),
     "prepare": ("nuwa.data.prepare_species", "Prepare AP-10K species subsets and a ready-to-use pose config"),

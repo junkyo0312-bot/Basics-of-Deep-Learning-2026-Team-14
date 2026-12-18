@@ -261,5 +261,100 @@ class BlockScoringChecks(unittest.TestCase):
             self.assertEqual(entry["note"], "nothing to rank")
 
 
+class TaylorMainPathChecks(unittest.TestCase):
+    def test_main_prune_and_derive_accept_taylor_with_same_ranking_syntax(self):
+        import main
+        parser = main.get_args_parser()
+        for kind in ("nuwa", "obs", "taylor"):
+            prune_args = parser.parse_args(["prune", "--anchor", "a.pth", "--pruning-rate", "0.4", "--ranking", kind])
+            self.assertEqual(prune_args.ranking, kind)
+            derive_args = parser.parse_args(["derive", "--species", "dog", "--pruning-rate", "0.4", "--ranking", kind])
+            self.assertEqual(derive_args.ranking, kind)
+        blended = parser.parse_args(["prune", "--anchor", "a.pth", "--pruning-rate", "0.4",
+                                     "--ranking", "taylor", "--blend-with", "obs", "--blend-lambda", "0.3"])
+        self.assertEqual((blended.ranking, blended.blend_with, blended.blend_lambda), ("taylor", "obs", 0.3))
+
+    def test_collect_taylor_features_delegates_to_existing_taylor_path(self):
+        import types
+        from unittest.mock import patch
+        from ..method import pruning
+
+        seen = {}
+        expected_taylor = [np.array([2.0, 1.0], dtype=np.float32)]
+        expected_act = [np.array([0.5, 1.5], dtype=np.float32)]
+
+        def fake_crops(settings):
+            seen["settings"] = dict(settings)
+            return {"metadata": {"source_split": "train"}}
+
+        def fake_factory(fixed, importance, shared, feature_dir):
+            seen["importance"] = importance
+            seen["feature_dir"] = Path(feature_dir)
+
+            def collector(cfg, model, args, species, split_id, token_counts, directory):
+                seen["collecting_args"] = (args.smoke_test, args.strategy, args.calibration_samples)
+                shared["activation_scores"] = expected_act
+                return expected_taylor, ["block_00.npy"], {"importance": "taylor"}
+
+            return collector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = types.SimpleNamespace(
+                data_root="data/ap-10k", seed=7, smoke_test=False,
+                calibration_samples=64, strategy="optimize",
+            )
+            with patch("nuwa.experiments.run_single.collect_stable_crops", side_effect=fake_crops), \
+                 patch("nuwa.experiments.ofp.make_ofp_feature_collector", side_effect=fake_factory):
+                scores, act, paths, meta = pruning._collect_taylor_features(
+                    None, None, args, ["dog"], 1, [192], Path(tmp), Path("cfg.py"),
+                )
+        self.assertEqual(seen["importance"], "taylor")
+        self.assertEqual(seen["settings"]["species"], ["dog"])
+        self.assertEqual(seen["settings"]["seed"], 7)
+        self.assertIsNone(seen["settings"]["importance_samples"])
+        self.assertEqual(seen["settings"]["calibration_samples"], 64)
+        self.assertEqual(seen["collecting_args"], (False, "optimize", 64))
+        self.assertEqual(paths, ["block_00.npy"])
+        self.assertEqual(meta["importance"], "taylor")
+        np.testing.assert_array_equal(scores[0], expected_taylor[0])
+        np.testing.assert_array_equal(act[0], expected_act[0])
+
+    def test_apply_taylor_ranking_passthrough_and_blends(self):
+        import types
+        import torch
+        from ..method import pruning
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            h, w = make_problem(rows=120, width=16, out=5, seed=11)
+            feat_path = tmp_path / "block_00.npy"
+            np.save(feat_path, h.reshape(20, 6, 16))
+            taylor = [np.linspace(1.0, 16.0, 16, dtype=np.float32)]
+            act = [np.linspace(16.0, 1.0, 16, dtype=np.float32)]
+            block = types.SimpleNamespace(mlp=types.SimpleNamespace(
+                fc2=types.SimpleNamespace(weight=torch.from_numpy(w.astype(np.float32)))
+            ))
+            model = types.SimpleNamespace(backbone=types.SimpleNamespace(blocks=[block]))
+
+            out_plain = tmp_path / "plain"
+            out_plain.mkdir()
+            args = types.SimpleNamespace(ranking="taylor", blend_with=None, blend_lambda=0.5, damp=None)
+            scores, report = pruning._apply_taylor_ranking(model, [feat_path], [8], taylor, act, args, out_plain)
+            np.testing.assert_array_equal(scores[0], taylor[0])
+            self.assertEqual(report, [])
+
+            out_blend = tmp_path / "blend"
+            out_blend.mkdir()
+            args_blend = types.SimpleNamespace(ranking="taylor", blend_with="obs", blend_lambda=0.5, damp=1e-12)
+            blended, blend_report = pruning._apply_taylor_ranking(
+                model, [feat_path], [8], taylor, act, args_blend, out_blend,
+            )
+            obs_scores, _ = ranking.score_blocks([w], [feat_path], [8], act, "obs", damp=1e-12)
+            np.testing.assert_allclose(blended[0], ranking.blend(taylor[0], obs_scores[0], 0.5))
+            self.assertEqual(blend_report[0]["ranking"], "taylor")
+            self.assertEqual(blend_report[0]["blend_with"], "obs")
+            self.assertTrue((out_blend / "ranking_scores.npz").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
